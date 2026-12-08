@@ -5,6 +5,77 @@ All notable changes to CairnCI are documented here. This project adheres to
 workflows by major tag (e.g. `@v1`); see
 [docs/consumer-setup.md](docs/consumer-setup.md).
 
+## [v1.3.1] - 2026-12-08
+
+### Added
+
+- **field-governance-gate extension** — an org-free PR gate
+  (`.github/actions/field-governance-gate/`) that verifies newly created **and
+  modified** Salesforce fields carry the governance metadata the repo requires:
+  Description, Help Text, Data Owner, Field Usage, Data Sensitivity Level and
+  Compliance Categorization. No org connection and no `sf` CLI — pure git plus
+  filesystem. Policy is source-tracked in the consumer repo (default
+  `.cairnci/field-governance-gate.json`; see
+  `examples/field-governance-gate.json`) and layered: repository-level
+  `severity`/`require`, then per-object-family `objectTypes`, then the first
+  matching scoped rule, then per-object `objectOverrides`, then per-tag.
+  Requirements support `severity`, `minLength`, `allowed` and `pattern`
+  constraints, not just presence. Bypass patterns for objects and fields work
+  globally and per rule (they union). Follows the extension exit-code contract
+  (0 ok, 10 warn, 1 error, 2 config), and annotations are anchored to the field
+  file so they land on the PR diff. Released as `field-governance-gate/v1.0.0`.
+
+- **Per-tag severity in `field-governance-gate`** (`field-governance-gate/v1.1.0`)
+  — `severity` inside a `require` entry sets the severity for that one tag,
+  overriding every layer including `objectOverrides`. It is the only way to
+  express "a missing description blocks the PR but a missing tooltip only
+  warns": scoped rules match per *field*, not per tag, so every tag in one rule
+  otherwise shares its severity. Tags that omit it inherit the resolved layer
+  severity, so only the exceptions need naming. Supports the usual adoption
+  path — enable a requirement as `warn` everywhere, then promote tags to
+  `error` one at a time.
+
+  Because it only audits fields the PR touched, adopting a standard does not
+  require backfilling existing metadata first.
+
+### Changed
+
+- **`field-permset-gate` is renamed to `field-governance-gate`** and rewritten
+  onto the current extension pattern (`run.sh` + `gate.mjs` + pure `lib/`,
+  JSON config, exit-code contract, sticky PR comment). Its permission-set
+  *access* checks are not carried over — those belong to `permset-access-gate`,
+  which shipped in v1.3.0. `forbid-breaking-field-changes` is dropped as
+  out of scope for a governance gate. See the migration table in
+  `.github/actions/field-governance-gate/README.md`. Docs and examples that
+  used `field-permset-gate` as the running example now reference the new name.
+
+### Fixed
+
+- **Consumers owned by another account or organization never received
+  `SFDX_AUTH_URL`.** `sf-validate.yml` and `sf-deploy.yml` declared no secrets
+  and required `secrets: inherit`, but GitHub only honors `inherit` for reusable
+  workflows in the same organization or enterprise, so every external consumer
+  failed pre-flight with "SFDX_AUTH_URL secret is empty or not set". Both
+  workflows now declare `SFDX_AUTH_URL` as an optional `workflow_call` secret,
+  so callers can map it explicitly (`secrets: { SFDX_AUTH_URL: ... }`); the
+  docs and example callers now do so. `secrets: inherit` keeps working for
+  same-owner callers, and an `SFDX_AUTH_URL` secret on the GitHub Environment
+  named by `environment` still takes precedence inside the job. The pre-flight
+  error now explains the cross-owner case.
+
+- **`field-governance-gate` silently ignored unknown `require` constraints.** A
+  typo'd or unsupported key inside a constraints object was dropped, so a
+  policy that looked configured did nothing — a `severty` typo would leave a
+  requirement blocking merges with no indication why. Unknown keys are now a
+  config error (exit 2) naming the valid set. Shipped in
+  `field-governance-gate/v1.1.0`; stricter than v1.0.0, but v1.0.0 was
+  published the same day and no consumer config predates it.
+- **Data Owner was checked against an element Salesforce rejects.**
+  `field-permset-gate` looked for `<businessOwner>`; a check-only deploy against
+  a live org fails that outright (`Element ...businessOwner invalid at this
+  location in type CustomField`). The real elements are `<businessOwnerUser>`
+  and `<businessOwnerGroup>`, either of which now satisfies the requirement.
+
 ## [v1.3.0] - 2026-07-21
 
 ### Added
