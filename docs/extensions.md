@@ -134,7 +134,7 @@ tags. CairnCI-Extensions holds only actual extensions.
 
 Each extension lives under `.github/actions/<extension-name>/`:
 
-```
+```text
 .github/actions/
   field-governance-gate/
     action.yml                        ← composite action definition
