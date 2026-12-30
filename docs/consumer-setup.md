@@ -31,8 +31,17 @@ Sections 1–3 apply to **both** paths. Then do **either** §4A or §4B.
 
 ```bash
 sf org login web --alias myorg          # one-time, interactive
-sf org display --target-org myorg --verbose   # copy the "Sfdx Auth Url" (force://...)
+# Store the org's auth URL (force://...) as the SFDX_AUTH_URL secret without
+# printing it. Needs Salesforce CLI 2.136.8 or later, plus jq and the gh CLI.
+sf org auth show-sfdx-auth-url --target-org myorg --json \
+  | jq -r .result.sfdxAuthUrl | gh secret set SFDX_AUTH_URL
+# For an Environment secret (§3), add --env <environment-name> to gh secret set.
 ```
+
+`sf org display --verbose` no longer shows the URL: since CLI 2.136.8 it prints
+`[REDACTED] Use 'sf org auth show-sfdx-auth-url' to view` instead. The workflows'
+pre-flight check fails fast with a clear message if `SFDX_AUTH_URL` does not
+start with `force://`, so a placeholder stored by mistake is caught before login.
 
 ## 3. Store the auth URL as a secret
 
@@ -62,7 +71,7 @@ version you pin. **Which features run** is decided by which callers you add;
    - For the optional governance gate and other add-ons, see
      [CairnCI-Extensions](https://github.com/Fossiltalk/CairnCI-Extensions).
 2. **Pin the version.** Each caller references a released tag, e.g.
-   `uses: Fossiltalk/CairnCI/.github/workflows/sf-validate.yml@v1`. Use a
+   `uses: Fossiltalk/CairnCI-Public/.github/workflows/sf-validate.yml@v1`. Use a
    major tag (`@v1`) for automatic minor updates, or pin to an exact tag/commit
    SHA for maximum reproducibility (recommended for production/government).
 3. (Optional) Add [`examples/config.json`](../examples/config.json) at
@@ -111,16 +120,25 @@ reviewed and pinned (no external action references at run time).
    preserving paths:
    - `.github/workflows/sf-validate.yml`
    - `.github/workflows/sf-deploy.yml`
+   - `.github/actions/extension-caller/` (the workflows call it at every
+     extension phase)
 
-   For example, from a checkout of `CairnCI` at tag `v1.2.0`:
+   For example, from a checkout of
+   [`Fossiltalk/CairnCI-Public`](https://github.com/Fossiltalk/CairnCI-Public)
+   at tag `v1.4.0` (`git clone --branch v1.4.0 https://github.com/Fossiltalk/CairnCI-Public.git`):
 
    ```bash
-   # run from the root of YOUR repo; SRC points at a CairnCI checkout @ the tag
-   SRC=/path/to/CairnCI
-   mkdir -p .github/workflows
+   # run from the root of YOUR repo; SRC points at a CairnCI-Public checkout @ the tag
+   SRC=/path/to/CairnCI-Public
+   mkdir -p .github/workflows .github/actions
    cp "$SRC/.github/workflows/sf-validate.yml" .github/workflows/
    cp "$SRC/.github/workflows/sf-deploy.yml"   .github/workflows/
-   echo "vendored from Fossiltalk/CairnCI@v1.2.0" > .github/CAIRNCI_VERSION
+   cp -R "$SRC/.github/actions/extension-caller" .github/actions/
+   # Point the workflows at your copy of the extension caller instead of CairnCI-Public.
+   sed -i.bak 's#Fossiltalk/CairnCI-Public/\.github/actions/extension-caller@[^[:space:]]*#./.github/actions/extension-caller#' \
+     .github/workflows/sf-validate.yml .github/workflows/sf-deploy.yml
+   rm .github/workflows/*.bak
+   echo "vendored from Fossiltalk/CairnCI-Public@v1.4.0" > .github/CAIRNCI_VERSION
    ```
 
    Record the version you copied (the `CAIRNCI_VERSION` marker above) so
@@ -129,10 +147,10 @@ reviewed and pinned (no external action references at run time).
    [CairnCI-Extensions](https://github.com/Fossiltalk/CairnCI-Extensions).
 
 2. **Add caller workflows that reference the copies locally** (note `./` instead
-   of `Fossiltalk/CairnCI/...@v1`). The repo's own dogfood callers are ready
-   templates — copy them:
-   - [`.github/workflows/ci-validate.yml`](../.github/workflows/ci-validate.yml)
-   - [`.github/workflows/ci-deploy.yml`](../.github/workflows/ci-deploy.yml)
+   of `Fossiltalk/CairnCI-Public/...@v1`). The example callers are ready
+   templates: copy them and change each `uses:` line to the local `./` path:
+   - [`examples/caller-validate.yml`](../examples/caller-validate.yml)
+   - [`examples/caller-deploy.yml`](../examples/caller-deploy.yml)
 
    ```yaml
    # .github/workflows/sf-validate.yml (your caller)
@@ -154,9 +172,9 @@ reviewed and pinned (no external action references at run time).
    pinned version is simply "whatever you last copied."
 
 > Local `./` references resolve against **your** repo's checkout, which is why
-> vendoring works without any cross-repo plumbing. (This is also why the
-> reusable workflows are self-contained rather than split into separately
-> referenced actions.)
+> vendoring works without any cross-repo plumbing. The reusable workflows
+> reference one composite action, `extension-caller`, which step 1 copies and
+> points at your local copy.
 
 ---
 
@@ -172,9 +190,35 @@ reviewed and pinned (no external action references at run time).
   the same delta/destructive mode, and was produced by a run of this
   repository itself (never a fork PR). That holds for a merge, squash or rebase
   of an up-to-date PR. Otherwise — the base moved after validation, several PRs
-  landed in one push, the validation expired (~10 days), or the repo is private
-  without `actions: read` (see the known limitation in the changelog) — it falls
-  back to a full deploy. It never deploys a validation of different content.
+  landed in one push, the validation expired (~10 days), or the token could
+  not list artifacts — it falls back to a full deploy. It never deploys a
+  validation of different content.
+
+> **Deploy permissions.** The deploy job requests `contents: write`,
+> `pull-requests: write` (rollback, §5a) and `actions: read` (listing the PR's
+> validation artifacts, which private repositories require). A reusable
+> workflow gets no more than its caller job grants, so **if your deploy caller
+> sets a `permissions:` block, it must list all three** — otherwise GitHub
+> rejects the run before it starts, with an error like *"The nested job
+> 'deploy' is requesting 'actions: read', but is only allowed 'actions:
+> none'"*. With no block, the job gets your repository's default token
+> permissions: the permissive (read and write) default covers all three; the
+> restricted default does not, so set the block:
+>
+> ```yaml
+> jobs:
+>   deploy:
+>     uses: Fossiltalk/CairnCI-Public/.github/workflows/sf-deploy.yml@v1
+>     permissions:
+>       contents: write
+>       pull-requests: write
+>       actions: read
+>     secrets:
+>       SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL }}
+> ```
+>
+> If the token still can't list artifacts, the run logs a `::notice::` naming
+> `actions: read` and runs a full deploy instead.
 
 ### 5a. Roll back the merge if a deploy fails (optional)
 
@@ -188,7 +232,9 @@ landed.
 > have already committed when a later one fails: rules can be left
 > **inactive**, and OmniStudio metadata stays **live**. The job then fails with
 > an error and lists exactly what was left changed in the job summary; a git
-> rollback does not undo those org changes. Set `rollback-strategy` (input or config) to re-align git with the org:
+> rollback does not undo those org changes.
+
+Set `rollback-strategy` (input or config) to re-align git with the org:
 
 - `none` (default) — do nothing.
 - `revert-pr` — open a PR that reverts the merged change(s). **Recommended for
@@ -202,8 +248,8 @@ deploy job still reports failure so the problem stays visible.
 **Permissions:** rollback needs the workflow token to have `contents: write`
 (and `pull-requests: write` for `revert-pr`). Ensure your repo's
 **Settings → Actions → General → Workflow permissions** is set to *Read and
-write*, or grant it in your caller workflow — the reusable workflow can't exceed
-what your repo allows.
+write*, or grant it in your caller workflow (with `actions: read`, see §5) — the
+reusable workflow can't exceed what your repo allows.
 
 ### 5b. Matching and duplicate rule deployments (optional)
 
@@ -231,22 +277,112 @@ The feature also queries the org's Tooling API before deploying and raises a **w
 ### 5c. Validate against a fresh scratch org (optional)
 
 By default validation runs against the org from the `SFDX_AUTH_URL` secret. Set
-`org-mode: scratch` on the **validate** caller to instead spin up an **ephemeral
-scratch org**, validate against it, and delete it afterward. This needs a
-`DEVHUB_SFDX_AUTH_URL` secret (a Dev Hub auth URL) and a scratch definition file
-(`scratch-def-file`, default `config/project-scratch-def.json`). Handy for
-validating against a clean org or for integration-testing the pipeline itself.
-A fresh scratch org is empty, so pair it with `delta: false`.
+`org-mode: scratch` on the **validate** caller to validate against a fresh
+**scratch org** instead: the job logs in to your Dev Hub, creates a scratch org
+from your definition file (1-day lifetime), validates, then deletes the org and
+logs out of the Dev Hub, even when the validation fails. Useful when you have no
+sandbox to validate against (for example a Developer Edition Dev Hub).
+
+**Scratch orgs are validate-only.** `sf-deploy.yml` always deploys to the org of
+`SFDX_AUTH_URL`; there is no scratch deploy target.
+
+You need:
+
+- A **`DEVHUB_SFDX_AUTH_URL`** secret: the auth URL of an org with Dev Hub
+  enabled (get it as in §2, with the Dev Hub's alias). `SFDX_AUTH_URL` is not
+  used in scratch mode. Map it explicitly, as for `SFDX_AUTH_URL` (§4A), since
+  `secrets: inherit` does not cross owners.
+- A scratch definition file in the repo: `scratch-def-file`, default
+  `config/project-scratch-def.json`.
+
+```yaml
+jobs:
+  validate:
+    uses: Fossiltalk/CairnCI-Public/.github/workflows/sf-validate.yml@v1
+    with:
+      org-mode: scratch
+      # scratch-def-file: config/project-scratch-def.json
+    secrets:
+      DEVHUB_SFDX_AUTH_URL: ${{ secrets.DEVHUB_SFDX_AUTH_URL }}
+```
+
+What changes in scratch mode:
+
+- **Always full-branch.** A new scratch org is empty, so the whole `source-dir`
+  is validated: `delta`, `allowDestructiveChanges` and `ruleDeploy` are forced
+  off (with a warning if you asked for them). There is nothing to delete and no
+  active rule to work around in an empty org. The OmniStudio-first split is a
+  deploy feature and does not apply to validation.
+- **No quick deploy.** A scratch validation is never uploaded as an
+  `sf-validation-*` artifact, and `sf-deploy.yml` refuses any validation marked
+  `orgMode: scratch`, so merging always runs a full deploy against the real org.
+- **Dev Hub limits apply.** Every run creates one scratch org. A Developer
+  Edition Dev Hub allows only **3 active and 6 new scratch orgs per day**, so
+  busy repositories (several PRs a day, re-runs) can hit the daily limit;
+  production or partner Dev Hubs allow far more. Orgs that fail to delete
+  expire after one day.
+- Extensions in the validate phases run against the scratch org.
 
 ### 5d. Delta vs. full-branch deploys (optional)
 
 By default (`delta: true`) only the metadata that changed is validated/deployed,
 using [sfdx-git-delta](https://github.com/scolladon/sfdx-git-delta) — fast, and
-the common case. Set `delta: false` (input or config) to validate/deploy the
+the common case. Set the `delta: false` input, or `allowDeltaDeploys: false` in
+the config file (§6; `delta` is accepted there as an alias), to validate/deploy the
 **entire `source-dir`** instead. In full-branch mode the sfdx-git-delta plugin is
-not installed or used at all.
+not installed or used at all, unless `allowDestructiveChanges` is on: it then
+only detects deleted metadata.
 
 See the `rule-deploy` section (§5b) for a related constraint; that feature also requires delta mode.
+
+#### Where a delta starts (`deltaBase`)
+
+By default (`deltaBase: last-deploy`) a deploy diffs from **the last commit that
+this workflow deployed successfully** to the branch's org, not from the
+previous push. So if deploy N fails, or GitHub's concurrency handling cancels
+it, push N+1 deploys N's changes as well, and the org does not drift from the
+branch.
+
+- **How it is recorded.** After a deploy succeeds (a quick deploy, a normal
+  deploy, or every phase of a split `rule-deploy` / OmniStudio deploy), the
+  workflow force-moves the lightweight tag `cairnci/deployed/<branch>` to the
+  deployed commit. The branch name is encoded so it is a safe ref name: `%`
+  becomes `%25`, then `/` becomes `%2F` (`release/1.2` →
+  `cairnci/deployed/release%2F1.2`). A failed, partial or cancelled deploy never
+  moves it. The tag only ever moves forward: the push is a compare-and-swap
+  (`--force-with-lease`), and it is skipped with a notice if the tag is not an
+  ancestor of the deployed commit (for example a newer run already moved it).
+  A run that deployed nothing because nothing changed still records.
+- **No usable tag: one full deploy.** If the tag does not exist yet (the first
+  run after upgrading), or it is no longer an ancestor of the pushed commit (a
+  force-push rewrote history), the run deploys the **whole `source-dir`** with
+  a `::notice::`, then records the tag. To skip that one-off full deploy, seed
+  the tag yourself at the commit you know the org matches:
+  `git push origin <sha>:refs/tags/cairnci/deployed/<encoded-branch>`.
+  A full run still detects deletions only within the push
+  (`github.event.before..HEAD`), as before.
+- **Validation uses the same base.** A PR validation diffs from the target
+  branch's tag when it exists and is an ancestor of the PR head; otherwise it
+  diffs from the merge base. That keeps the validated delta equal to the
+  delta the deploy will run, so the quick deploy can match. If another deploy
+  moves the tag between the validation and the deploy, the deltas differ, and
+  the deploy runs normally instead of quick-deploying: slower, never wrong.
+- **Rollback** (`rollback-strategy`, §5a) still reverts only this push
+  (`github.event.before..HEAD`). Commits from earlier, failed deploys stay on
+  the branch; since the tag did not move for them, the next deploy retries
+  them.
+- **Permissions and rulesets.** Pushing the tag uses the job's `GITHUB_TOKEN`
+  with the `contents: write` the deploy already needs (it does not trigger
+  other workflows). A tag ruleset that blocks creating or updating
+  `cairnci/deployed/*` makes the push fail: the deploy still passes, with a
+  `::warning::`, and the next run falls back to a full deploy. Exempt that
+  pattern, or allow GitHub Actions to bypass the ruleset.
+- **Opting out.** Set `delta-base: push` (or `deltaBase: "push"` in the config
+  file) to keep the v1.4.0-and-earlier behavior: the delta starts at the previous push
+  and no tag is written. A run that is not for a branch (a tag or
+  `workflow_dispatch` on a tag) also uses the previous push. In that mode,
+  failed or cancelled deploys drop out of later deltas, so re-run a full
+  deploy after one.
 
 > sfdx-git-delta is an unsigned Salesforce CLI plugin. Rather than auto-answering
 > the install prompt, the pipeline adds it to the CLI's
@@ -317,9 +453,28 @@ built-in default applies.
 
 Structural settings — `runs-on`, `environment`, and the `on:` triggers — are
 evaluated before any step runs, so they **must** stay in the caller workflow
-(they can't come from the file). The config file covers behavioral settings:
-`sourceDir`, `testLevel`, `tests`, `wait`, `rollbackStrategy`,
-`omnistudioStandardRuntimeFirst`.
+(they can't come from the file). The config file covers behavioral settings.
+One file serves both workflows; each reads the keys that apply to it:
+
+| Config key | Input | Default | Read by |
+|---|---|---|---|
+| `sourceDir` | `source-dir` | `force-app` | validate, deploy |
+| `allowDeltaDeploys` | `delta` | `true` | validate, deploy |
+| `deltaBase` | `delta-base` | `last-deploy` | validate, deploy |
+| `allowDestructiveChanges` | `allow-destructive-changes` | `false` | validate, deploy |
+| `testLevel` | `test-level` | `RunLocalTests` | validate, deploy |
+| `tests` | `tests` | `""` | validate, deploy |
+| `wait` | `wait` | `60` | validate, deploy |
+| `ruleDeploy` | `rule-deploy` | `false` | validate, deploy |
+| `minCoverage` | `min-coverage` | `75` | validate |
+| `noTestsRun` | `no-tests-run` | `warn` | validate |
+| `rollbackStrategy` | `rollback-strategy` | `none` | deploy |
+| `omnistudioStandardRuntimeFirst` | `omnistudio-standard-runtime-first` | `false` | deploy |
+
+`delta` is accepted in the file as an alias for `allowDeltaDeploys` (if both
+are set, `allowDeltaDeploys` wins, with a warning). Any other key, apart from
+`$comment`, is ignored with a `::warning::` in the run log, so a typo does not
+pass silently.
 
 Optional extensions follow the same precedence with their own config files —
 e.g. the field gate's `.cairnci/field-policy.json` (see
@@ -331,21 +486,41 @@ e.g. the field gate's `.cairnci/field-policy.json` (see
 |------------------|------------------|-------|
 | `source-dir`     | `force-app`      | Your SFDX source directory. |
 | `delta`          | `true`           | `true` = only changed metadata (sfdx-git-delta); `false` = whole `source-dir`. See §5d. |
-| `test-level`     | `RunLocalTests`  | `NoTestRun` / `RunSpecifiedTests` / `RunLocalTests` / `RunAllTestsInOrg`. |
+| `delta-base`     | `last-deploy`    | Where a delta starts. `last-deploy` = the last successful deploy, tracked in the tag `cairnci/deployed/<branch>`; `push` = the previous push (v1.4.0 and earlier). Config key `deltaBase`. See §5d. |
+| `test-level`     | `RunLocalTests`  | `NoTestRun` / `RunSpecifiedTests` / `RunRelevantTests` (Beta) / `RunLocalTests` / `RunAllTestsInOrg`. See "Coverage and test levels" below. |
 | `tests`          | `""`             | Space/comma separated classes when `RunSpecifiedTests`. |
-| `node-version`   | `lts/*`          | Latest Node LTS. sfdx-git-delta requires >= 20. |
-| `sf-cli-version` | `latest`         | npm dist-tag or exact version. |
-| `sgd-version`    | `stable`         | sfdx-git-delta dist-tag or exact version. |
+| `node-version`   | `22`             | @salesforce/cli 2.142+ needs Node >= 22.10; sfdx-git-delta needs >= 20. |
+| `sf-cli-version` | `2.142.7`        | Pinned for a reproducible toolchain; moved by the toolchain bump workflow after the compatibility probe passes. npm dist-tag or exact version. |
+| `sgd-version`    | `6.31.0`         | Pinned like `sf-cli-version`. sfdx-git-delta dist-tag or exact version. |
 | `runs-on`        | `["ubuntu-latest"]` | JSON array string. Self-hosted: `'["self-hosted","linux"]'`. |
 | `wait`           | `60`             | Minutes to wait for the org job. |
-| `environment`    | `""` (deploy only) | GitHub Environment to deploy to. |
+| `environment`    | `""`             | GitHub Environment whose `SFDX_AUTH_URL` the job uses (and, for deploy, its protection rules). |
 | `rollback-strategy` | `none` (deploy only) | `none` / `revert-pr` / `revert-push`. See §5a. |
-| `org-mode`       | `auth-url` (validate only) | `auth-url` or `scratch` (create/delete an ephemeral scratch org from a Dev Hub). See §5c. |
+| `org-mode`       | `auth-url` (validate only) | `auth-url` = the `SFDX_AUTH_URL` org; `scratch` = a 1-day scratch org from the `DEVHUB_SFDX_AUTH_URL` Dev Hub, deleted after the run. Full-branch only, never quick-deployed. See §5c. |
 | `scratch-def-file` | `config/project-scratch-def.json` (validate only) | Scratch definition file used when `org-mode: scratch`. |
 | `min-coverage`   | `75` (validate only) | Minimum org-wide Apex coverage % required to pass. |
+| `no-tests-run`   | `warn` (validate only) | `warn` / `fail`: what to do when the validation should have run Apex tests but ran none. See "Coverage and test levels" below. |
 | `rule-deploy`    | `false`          | `true` = 3-step path for MatchingRule/DuplicateRule (deactivate → update → activate). Delta mode only. See §5b. |
 | `omnistudio-standard-runtime-first` | `false` (deploy only) | `true` = OmniStudio Standard Runtime content deploys in its own step ahead of the rest. Delta mode only. See §5e. |
+| `allow-destructive-changes` | `false` | `true` = include deleted metadata (destructive changes). Config key `allowDestructiveChanges`. |
 | `config-file`    | `.cairnci/config.json` | Path to the optional JSON config file. |
+| `extensions-config-file` | `.cairnci/extensions.json` | Source-tracked extension hooks. See [extensions](extensions.md). |
+| `cache-toolchain` | `true`          | Cache the installed CLI and sfdx-git-delta in the Actions cache (keyed by OS, architecture and versions). Org auth is never cached. Set `false` on persistent self-hosted runners. See §8. |
+
+### Coverage and test levels
+
+The validate workflow's coverage gate follows the test level, so a change
+with no Apex is never blocked for lacking coverage.
+
+| Test level | What the gate does |
+|---|---|
+| `NoTestRun` | Nothing to check. |
+| `RunLocalTests`, `RunAllTestsInOrg` | The org's tests run whatever the change holds, so coverage is always checked against `min-coverage`, a custom-field-only change included. If no tests ran at all (an org with no local tests), the gate warns, or fails with `no-tests-run: fail`. |
+| `RunSpecifiedTests`, `RunRelevantTests` (Beta) | Tests are scoped to the change. A change with no Apex classes or triggers passes quietly. A change with Apex is checked against `min-coverage`; if no tests ran, the gate warns, or fails with `no-tests-run: fail`. |
+
+Salesforce returns coverage with the validation result whenever tests run, so
+nothing extra needs turning on. In full-branch mode (`delta: false`) "the
+change" is the whole `source-dir`.
 
 ## 8. Runners
 
@@ -354,6 +529,15 @@ toolchain install detects an existing `sf`/`sfdx-git-delta` at the requested
 version and skips reinstalling. Self-hosted runners that are not GitHub-hosted
 should have `git`, `node`, `npm`, `unzip`, and (for quick-deploy reuse) the `gh`
 CLI available; if `gh` is missing the deploy job simply runs a full deploy.
+
+On a persistent self-hosted runner the toolchain is already installed, so the
+Actions cache only costs upload time and cache quota: pass
+`cache-toolchain: false`. Either way, a job that logged in logs out of the
+target org in a final `if: always()` step and clears the global `target-org`
+default, so no org auth is left in the runner user's `~/.sf` / `~/.sfdx` after
+a job. Jobs on one runner share that home directory
+and the `target-org` alias, so do not run two CairnCI jobs at once under the
+same runner user.
 
 ## 9. Optional extensions
 

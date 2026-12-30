@@ -5,6 +5,134 @@ All notable changes to CairnCI are documented here. This project adheres to
 workflows by major tag (e.g. `@v1`); see
 [docs/consumer-setup.md](docs/consumer-setup.md).
 
+## [v1.5.0] - 2026-12-30
+
+### Security
+
+- **The toolchain cache could store org auth.** Both workflows cached `~/.sf`,
+  and `actions/cache` saves after the org login, so live auth could land in the
+  repository's Actions cache. Only `~/.npm-global` and `~/.local/share/sf` are
+  cached now, and the cache key includes `runner.arch`.
+- **Org auth outlived the job on self-hosted runners.** Both workflows now log
+  out of the target org in a final `if: always()` step.
+
+### Added
+
+- **`noTestsRun` config key / `no-tests-run` input on `sf-validate.yml`**
+  (`warn` or `fail`, default `warn`): what the coverage gate does when the
+  validation should have run Apex tests but ran none. Ignored when the test
+  level is `NoTestRun`, and with `RunSpecifiedTests` or `RunRelevantTests`
+  when the change holds no Apex classes or triggers.
+- **`RunRelevantTests` (Beta) test level** is now documented and handled by the
+  coverage gate. Salesforce picks the tests from what the change deploys.
+- **`org-mode: scratch` on `sf-validate.yml`** (inputs `org-mode`,
+  `scratch-def-file`; optional secret `DEVHUB_SFDX_AUTH_URL`). Validates
+  against a 1-day scratch org created from your Dev Hub, deleted when the job
+  ends. Always full-branch (no delta, destructive changes or rule split), never
+  reused for a quick deploy (`sf-deploy.yml` refuses `orgMode: scratch`), and
+  validate-only. The feature has been documented since v1.0.0, but its code
+  was removed in June 2026 without the docs being updated, so every published
+  release rejected `org-mode` as an unexpected input.
+- `cache-toolchain` input (boolean, default `true`) on both workflows, to turn
+  the toolchain cache off on persistent self-hosted runners.
+
+### Changed
+
+- **Quick deploy now works on private repositories.** The deploy job requests
+  `actions: read`, which listing the PR's validation artifacts needs there.
+  This resolves the v1.4.0 known limitation (every private-repo deploy fell
+  back to a full deploy with tests).
+
+  **Migration:** a deploy caller job with an explicit `permissions:` block
+  must add `actions: read` (next to `contents: write` and
+  `pull-requests: write`). Otherwise GitHub fails the run before any step
+  starts, with an error like *"The nested job 'deploy' is requesting
+  'actions: read', but is only allowed 'actions: none'"*. Callers without a
+  block are unaffected when the repository's default workflow permissions are
+  the permissive (read and write) setting; with the restricted default the
+  deploy call already needed an explicit block for `contents: write`, so add
+  `actions: read` there. `examples/caller-deploy.yml` and
+  `docs/consumer-setup.md` §5 show the block.
+- **Delta deploys start at the last successful deploy, not the previous
+  push.** A deploy used to diff from `github.event.before`, so the changes of a
+  failed or cancelled deploy were left out of every later delta and the org
+  drifted from the branch. `sf-deploy.yml` now records each fully successful
+  deploy in the lightweight tag `cairnci/deployed/<branch>` (branch name with
+  `%` and `/` escaped), moved forward only, and the next deploy diffs from it.
+  PR validation diffs from the base branch's tag too, so quick deploys still
+  match. New input `delta-base` / config key `deltaBase` (`last-deploy`,
+  the default, or `push` for the old behavior). See `docs/consumer-setup.md`
+  §5d.
+
+  **Upgrade note:** the first deploy of each branch after upgrading finds no
+  tag and deploys the whole `source-dir` once (seed the tag to avoid it). The
+  tag push uses the deploy's existing `contents: write`; a tag ruleset covering
+  `cairnci/deployed/*` blocks it, which only warns, and the next deploy is full
+  again.
+- **Config file: `delta` is accepted as an alias for `allowDeltaDeploys`.**
+  `examples/config.json` shipped `"delta"`, which the resolver never read, so
+  `{"delta": false}` silently kept delta mode. If both keys are set,
+  `allowDeltaDeploys` wins, with a warning.
+- **Config file: unknown keys warn.** Any key other than the documented ones
+  (and `$comment`) is reported with a `::warning::` instead of being ignored
+  silently; a key of the other workflow is noted, not warned about. A config
+  file that is not a JSON object is ignored with a warning.
+- The toolchain bump workflow now also updates the defaults table in
+  `docs/consumer-setup.md`, and a unit test fails CI if the two drift.
+
+- **Toolchain install does less work.** An exact `sf-cli-version` /
+  `sgd-version` skips the npm registry lookup, and the cache key records
+  whether sfdx-git-delta is installed (`sgdnone` otherwise), so a cache saved by
+  a full-branch run is not restored into a delta run that then reinstalls the
+  plugin on every job. The deploy job reads the repository id from
+  `github.repository_id` instead of an API call.
+- **Extension failures say why.** The extension caller's error and warning
+  annotations now include the failure reason (entry not found, clone failure
+  and so on) it already recorded.
+
+- **Config file: `null` counts as unset**, like an empty string, instead of
+  resolving to the text `null` (which, for example, turned delta mode off).
+
+### Fixed
+
+- **A validation that ran no tests reported 100% coverage and passed**
+  (CairnCI-Public #7). It now reports coverage as `none` (log: `n/a`), and the
+  coverage gate warns, or fails with `noTestsRun: fail`, and says so in the run
+  summary. How the gate treats a change depends on the test level:
+  `RunLocalTests` and `RunAllTestsInOrg` always check coverage, since the org's
+  tests run whatever the change holds; `RunSpecifiedTests` and
+  `RunRelevantTests` skip the gate quietly when the change has no Apex classes
+  or triggers (a custom field, say); `NoTestRun` never checks.
+- **A validate run with nothing to validate looked like a pass**
+  (CairnCI-Public #4). It now adds a notice on the run page and a line in the
+  run summary.
+- **The setup guide linked to callers that aren't published**
+  (CairnCI-Public #2). Path B now points at `examples/caller-validate.yml` and
+  `examples/caller-deploy.yml`.
+- **A placeholder `SFDX_AUTH_URL` failed late, at login.** Pre-flight now fails
+  with a clear message when the secret does not start with `force://`, such as
+  the `[REDACTED]` text current CLIs print from `sf org display --verbose`. The
+  docs now get the URL with `sf org auth show-sfdx-auth-url` (CLI 2.136.8+).
+- **Quick deploy hid why it could not list artifacts.** A failed artifact
+  listing now emits a `::notice::`; on HTTP 403 it names the missing
+  `actions: read` permission (the private-repo limitation below).
+- **Docs: config keys, defaults and repository names.** §6 lists every config
+  key with its input, default and the workflow that reads it; the §7 defaults
+  for `node-version`, `sf-cli-version` and `sgd-version` match the workflows
+  (`22`, `2.142.7`, `6.31.0`); every reference points at
+  `Fossiltalk/CairnCI-Public`, and Path B vendors from it, including the
+  extension caller. `examples/config.json` uses `allowDeltaDeploys` and lists
+  every key; `examples/caller-deploy.yml` explains what to do on GitHub Free,
+  and `examples/caller-validate.yml` no longer suggests a Node 20 toolchain.
+- **Pinning a release did not pin its extension caller.** The reusable
+  workflows called `extension-caller@v1`, so `sf-*.yml@vX.Y.Z` ran whatever
+  `v1` pointed at. `publish-tag.yml` now rewrites every
+  `Fossiltalk/CairnCI-Public/.github/actions/*@v1` reference in the published
+  workflow and action files to the exact release tag, and refuses the release
+  if any self-reference is left unpinned. The floating `v1` copy then calls the
+  same exact tag. `examples/` and `docs/` keep `@v1`: there the consumer picks
+  the pin.
+
 ## [v1.4.0] - 2026-12-08
 
 ### Security

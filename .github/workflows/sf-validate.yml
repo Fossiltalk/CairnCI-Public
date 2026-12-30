@@ -1,6 +1,9 @@
 # Reusable workflow: validate a pull request against a Salesforce org.
 #
 # Consumers call this from a thin caller workflow triggered on pull_request.
+# It validates against the org of the SFDX_AUTH_URL secret, or, with
+# `org-mode: scratch`, against a fresh scratch org created from a Dev Hub and
+# deleted afterwards (validate-only; sf-deploy.yml never targets scratch orgs).
 # It performs a delta-only, check-only validation (no changes are committed to
 # the org) and publishes the resulting validation job-id as an artifact so a
 # later quick deploy can reuse it.
@@ -36,6 +39,11 @@ on:
         required: false
         type: string
         default: "6.31.0"
+      cache-toolchain:
+        description: "Cache the installed Salesforce CLI and sfdx-git-delta (~/.npm-global, ~/.local/share/sf) in the repository's Actions cache, keyed by OS, architecture and toolchain versions. Org auth (~/.sf, ~/.sfdx) is never cached. Set false on persistent self-hosted runners, where the toolchain is already installed and the cache only costs upload time and cache quota. Default: true."
+        required: false
+        type: boolean
+        default: true
       config-file:
         description: "Path to an optional JSON config file in the consumer repo."
         required: false
@@ -48,13 +56,18 @@ on:
         required: false
         type: string
         default: ""
+      delta-base:
+        description: "Where a PR validation's delta starts. 'last-deploy' (default): the base branch's last successfully deployed commit (tag cairnci/deployed/<base>) when it exists, so the validation matches what sf-deploy will send and can be quick-deployed; otherwise the PR's merge base, as before. 'push': always the merge base. Config key: deltaBase (shared with sf-deploy.yml)."
+        required: false
+        type: string
+        default: ""
       delta:
         description: "'true' = validate only changed metadata (sfdx-git-delta); 'false' = validate the entire source-dir. Default: true."
         required: false
         type: string
         default: ""
       test-level:
-        description: "Apex test level: NoTestRun | RunSpecifiedTests | RunLocalTests | RunAllTestsInOrg. Default: RunLocalTests."
+        description: "Apex test level: NoTestRun | RunSpecifiedTests | RunRelevantTests (Beta) | RunLocalTests | RunAllTestsInOrg. Default: RunLocalTests."
         required: false
         type: string
         default: ""
@@ -73,6 +86,11 @@ on:
         required: false
         type: string
         default: ""
+      no-tests-run:
+        description: "What to do when the validation should have run Apex tests but ran none, so there is no coverage to check. 'warn' passes with a warning and a note in the run summary; 'fail' fails the coverage gate. Never applies with test-level NoTestRun, or with RunSpecifiedTests or RunRelevantTests when the change holds no Apex classes or triggers. Default: warn."
+        required: false
+        type: string
+        default: ""
       rule-deploy:
         description: "When 'true', MatchingRule and DuplicateRule metadata is extracted into a separate 3-step path (deactivate → update → activate) to work around Salesforce's active-rule edit restriction. Only applies in delta mode. Default: false."
         required: false
@@ -83,6 +101,16 @@ on:
         required: false
         type: string
         default: ""
+      org-mode:
+        description: "Where to validate. 'auth-url' (default): the org of the SFDX_AUTH_URL secret. 'scratch': a fresh scratch org created from the Dev Hub of the DEVHUB_SFDX_AUTH_URL secret (from scratch-def-file, 1-day lifetime) and deleted when the job ends. Scratch mode always validates the full source-dir (no delta, no destructive changes, no rule split), and its validation is never reused for a quick deploy."
+        required: false
+        type: string
+        default: "auth-url"
+      scratch-def-file:
+        description: "Scratch org definition file, used when org-mode is 'scratch'. Default: config/project-scratch-def.json."
+        required: false
+        type: string
+        default: "config/project-scratch-def.json"
       extensions-config-file:
         description: "Path to the optional, source-tracked extensions config JSON in the consumer repo. Extensions listed there run at the pre-validate / post-validate-success / post-validate-failure phases in config order. See docs/extensions.md. Default: .cairnci/extensions.json."
         required: false
@@ -92,10 +120,9 @@ on:
       SFDX_AUTH_URL:
         description: "SFDX auth URL (force://...) of the target org. Map it explicitly under the caller job's `secrets:` key when your repo is owned by a different account or organization than CairnCI-Public; `secrets: inherit` only crosses into reusable workflows of the same organization or enterprise. Same-owner callers may keep `secrets: inherit`. When the job is bound to a GitHub Environment (`environment` input) that holds a secret of this name, the environment secret takes precedence."
         required: false
-# SFDX_AUTH_URL is declared optional above so callers owned by another account or
-# organization can pass it explicitly (`secrets: inherit` does not cross owners).
-# If the job is environment-bound, GitHub gives the environment's secret of the
-# same name precedence, so environment-scoped auth keeps working either way.
+      DEVHUB_SFDX_AUTH_URL:
+        description: "SFDX auth URL (force://...) of the Dev Hub, needed only when org-mode is 'scratch'. Map it explicitly under the caller job's `secrets:` key when your repo is owned by a different account or organization than CairnCI-Public (`secrets: inherit` does not cross owners)."
+        required: false
 
 jobs:
   validate:
@@ -115,12 +142,52 @@ jobs:
       - name: Pre-flight checks
         shell: bash
         env:
+          ORG_MODE: ${{ inputs.org-mode }}
+          SCRATCH_DEF_FILE: ${{ inputs.scratch-def-file }}
           SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL }}
+          DEVHUB_SFDX_AUTH_URL: ${{ secrets.DEVHUB_SFDX_AUTH_URL }}
         run: |
+          case "${ORG_MODE:-auth-url}" in
+            auth-url) ;;
+            scratch)
+              # Scratch mode authenticates to the Dev Hub instead; SFDX_AUTH_URL is not used.
+              if [ -z "${DEVHUB_SFDX_AUTH_URL:-}" ]; then
+                echo "::error::org-mode 'scratch' needs the DEVHUB_SFDX_AUTH_URL secret (the Dev Hub's auth URL), and it is empty or not set. Map it explicitly under the caller job's \`secrets:\` key (see docs/consumer-setup.md section 5c)." >&2
+                exit 1
+              fi
+              case "$DEVHUB_SFDX_AUTH_URL" in
+                force://*) ;;
+                *)
+                  echo "::error::DEVHUB_SFDX_AUTH_URL is set but is not an SFDX auth URL (it must start with force://). Get it with \`sf org auth show-sfdx-auth-url --target-org <devhub-alias> --json | jq -r .result.sfdxAuthUrl | gh secret set DEVHUB_SFDX_AUTH_URL\`." >&2
+                  exit 1
+                  ;;
+              esac
+              if [ ! -f "$SCRATCH_DEF_FILE" ]; then
+                echo "::error::Scratch definition file '$SCRATCH_DEF_FILE' not found (set the scratch-def-file input)." >&2
+                exit 1
+              fi
+              exit 0
+              ;;
+            *)
+              echo "::error::org-mode must be 'auth-url' or 'scratch' (got '$ORG_MODE')." >&2
+              exit 1
+              ;;
+          esac
           if [ -z "${SFDX_AUTH_URL:-}" ]; then
             echo "::error::SFDX_AUTH_URL secret is empty or not set. If your repo is owned by a different account or organization than CairnCI-Public, \`secrets: inherit\` passes nothing: map SFDX_AUTH_URL explicitly under the caller job's \`secrets:\` key instead (see docs/consumer-setup.md)." >&2
             exit 1
           fi
+          # A real auth URL starts with force://. Anything else (for example the
+          # "[REDACTED] Use 'sf org auth show-sfdx-auth-url' to view" placeholder
+          # that `sf org display --verbose` prints since CLI 2.136.8) would only
+          # fail later, at login, with a less useful message. Never echo the value.
+          case "$SFDX_AUTH_URL" in
+            force://*) ;;
+            *)
+              echo "::error::SFDX_AUTH_URL is set but is not an SFDX auth URL (it must start with force://). \`sf org display --verbose\` no longer shows the URL; get it with \`sf org auth show-sfdx-auth-url --target-org <alias> --json | jq -r .result.sfdxAuthUrl | gh secret set SFDX_AUTH_URL\` (add \`--env <name>\` for an Environment secret). See docs/consumer-setup.md section 2." >&2
+              exit 1
+              ;;
+          esac
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -133,13 +200,15 @@ jobs:
           CONFIG_FILE: ${{ inputs.config-file }}
           IN_SOURCE_DIR: ${{ inputs.source-dir }}
           IN_DELTA: ${{ inputs.delta }}
+          IN_DELTA_BASE: ${{ inputs.delta-base }}
           IN_TEST_LEVEL: ${{ inputs.test-level }}
           IN_TESTS: ${{ inputs.tests }}
           IN_WAIT: ${{ inputs.wait }}
           IN_MIN_COVERAGE: ${{ inputs.min-coverage }}
-          IN_ROLLBACK_STRATEGY: ""
+          IN_NO_TESTS_RUN: ${{ inputs.no-tests-run }}
           IN_RULE_DEPLOY: ${{ inputs.rule-deploy }}
           IN_ALLOW_DESTRUCTIVE_CHANGES: ${{ inputs.allow-destructive-changes }}
+          ORG_MODE: ${{ inputs.org-mode }}
         run: |
           node <<'EOF'
           const fs = require("fs");
@@ -148,55 +217,97 @@ jobs:
           if (cfgPath && fs.existsSync(cfgPath)) {
             try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); console.log("Loaded config from " + cfgPath); }
             catch (e) { console.log("::warning::Could not parse " + cfgPath + ": " + e.message); }
+            if (cfg === null || typeof cfg !== "object" || Array.isArray(cfg)) {
+              console.log("::warning::" + cfgPath + " is not a JSON object — ignoring it.");
+              cfg = {};
+            }
           } else {
             console.log("No config file at '" + cfgPath + "' — using inputs/defaults.");
           }
-          const defaults = { sourceDir: "force-app", allowDeltaDeploys: "true", allowDestructiveChanges: "false", testLevel: "RunLocalTests", tests: "", wait: "60", minCoverage: "75", rollbackStrategy: "none", ruleDeploy: "false" };
+          const defaults = { sourceDir: "force-app", allowDeltaDeploys: "true", deltaBase: "last-deploy", allowDestructiveChanges: "false", testLevel: "RunLocalTests", tests: "", wait: "60", minCoverage: "75", noTestsRun: "warn", ruleDeploy: "false" };
+          // Config-file aliases (alias -> canonical key). `delta` matches the input name.
+          const aliases = { delta: "allowDeltaDeploys" };
+          for (const [alias, key] of Object.entries(aliases)) {
+            if (cfg[alias] == null) continue;
+            if (cfg[key] != null) console.log("::warning::" + cfgPath + " sets both '" + alias + "' and '" + key + "'; using '" + key + "'.");
+            else cfg[key] = cfg[alias];
+          }
+          // Every key either workflow reads from the shared config file. Identical in
+          // sf-validate.yml and sf-deploy.yml (a unit test checks); keys missing from
+          // this workflow's defaults belong to the other one.
+          const allKeys = ["sourceDir", "allowDeltaDeploys", "deltaBase", "allowDestructiveChanges", "testLevel", "tests", "wait", "minCoverage", "noTestsRun", "rollbackStrategy", "ruleDeploy", "omnistudioStandardRuntimeFirst"];
+          const otherWorkflowKeys = allKeys.filter((k) => !Object.hasOwn(defaults, k));
+          for (const k of Object.keys(cfg)) {
+            if (k === "$comment" || Object.hasOwn(defaults, k) || Object.hasOwn(aliases, k)) continue;
+            if (otherWorkflowKeys.includes(k)) { console.log("Config key '" + k + "' applies only to sf-deploy.yml — ignored here."); continue; }
+            console.log("::warning::Unknown key '" + k + "' in " + cfgPath + " — ignored. Known keys: " + allKeys.join(", ") + ".");
+          }
           const inputs = {
             sourceDir: process.env.IN_SOURCE_DIR,
             allowDeltaDeploys: process.env.IN_DELTA, // workflow `delta` input overrides config
+            deltaBase: process.env.IN_DELTA_BASE,
             allowDestructiveChanges: process.env.IN_ALLOW_DESTRUCTIVE_CHANGES, // workflow input overrides config
             testLevel: process.env.IN_TEST_LEVEL,
             tests: process.env.IN_TESTS,
             wait: process.env.IN_WAIT,
             minCoverage: process.env.IN_MIN_COVERAGE,
-            rollbackStrategy: process.env.IN_ROLLBACK_STRATEGY,
+            noTestsRun: process.env.IN_NO_TESTS_RUN,
             ruleDeploy: process.env.IN_RULE_DEPLOY,
           };
           const pick = (k) => {
             const i = inputs[k];
             if (i !== undefined && i !== "") return i;
-            if (cfg[k] !== undefined && String(cfg[k]) !== "") return String(cfg[k]);
+            if (cfg[k] != null && String(cfg[k]) !== "") return String(cfg[k]); // null = unset
             return defaults[k];
           };
           const map = {
             EFFECTIVE_SOURCE_DIR: "sourceDir",
             EFFECTIVE_DELTA: "allowDeltaDeploys",
+            EFFECTIVE_DELTA_BASE: "deltaBase",
             EFFECTIVE_ALLOW_DESTRUCTIVE_CHANGES: "allowDestructiveChanges",
             EFFECTIVE_TEST_LEVEL: "testLevel",
             EFFECTIVE_TESTS: "tests",
             EFFECTIVE_WAIT: "wait",
             EFFECTIVE_MIN_COVERAGE: "minCoverage",
-            EFFECTIVE_ROLLBACK_STRATEGY: "rollbackStrategy",
+            EFFECTIVE_NO_TESTS_RUN: "noTestsRun",
             EFFECTIVE_RULE_DEPLOY: "ruleDeploy",
           };
+          const resolved = Object.fromEntries(Object.keys(defaults).map((k) => [k, pick(k)]));
+          // A new scratch org is empty: validate the whole source-dir, with nothing
+          // to delete and no active rules to work around.
+          if (process.env.ORG_MODE === "scratch") {
+            const forced = { allowDeltaDeploys: "false", allowDestructiveChanges: "false", ruleDeploy: "false" };
+            for (const [k, v] of Object.entries(forced)) {
+              if (resolved[k] !== v && (Object.hasOwn(inputs, k) && inputs[k] || cfg[k] != null)) {
+                console.log("::warning::org-mode 'scratch' validates the full source-dir against an empty org, so " + k + "=" + resolved[k] + " is ignored (using " + v + ").");
+              }
+              resolved[k] = v;
+            }
+          }
           let out = "";
           for (const [envName, key] of Object.entries(map)) {
-            const v = pick(key);
+            const v = resolved[key];
             out += envName + "=" + v + "\n";
             console.log("resolved " + envName + "=" + v);
           }
           fs.appendFileSync(process.env.GITHUB_ENV, out);
           EOF
 
+      # Never cache ~/.sf or ~/.sfdx: actions/cache saves in a post-job step,
+      # after the org login below, so either would upload live org auth to the
+      # repository's Actions cache. Only the installed CLI and its plugins are
+      # cached. Self-hosted runners that keep the toolchain installed can turn
+      # this off with `cache-toolchain: false`. The key says `sgdnone` when this
+      # run does not install sfdx-git-delta, so a cache saved without the plugin
+      # is never restored into a run that needs it.
       - name: Cache Salesforce toolchain
+        if: inputs.cache-toolchain
         uses: actions/cache@v6
         with:
           path: |
             ~/.npm-global
             ~/.local/share/sf
-            ~/.sf
-          key: sf-toolchain-${{ runner.os }}-node${{ inputs.node-version }}-cli${{ inputs.sf-cli-version }}-sgd${{ inputs.sgd-version }}
+          key: sf-toolchain-${{ runner.os }}-${{ runner.arch }}-node${{ inputs.node-version }}-cli${{ inputs.sf-cli-version }}-sgd${{ (env.EFFECTIVE_DELTA == 'true' || env.EFFECTIVE_ALLOW_DESTRUCTIVE_CHANGES == 'true') && inputs.sgd-version || 'none' }}
 
       - name: Install Salesforce CLI + sfdx-git-delta
         shell: bash
@@ -212,7 +323,11 @@ jobs:
           echo "$HOME/.npm-global/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.npm-global/bin:$PATH"
 
-          cliWanted="$(npm view "@salesforce/cli@${SF_CLI_VERSION}" version)"
+          # An exact version needs no registry lookup; dist-tags and ranges do.
+          exact() {
+            if [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$2"; else npm view "$1@$2" version; fi
+          }
+          cliWanted="$(exact @salesforce/cli "$SF_CLI_VERSION")"
           cliInstalled="$(sf version 2>/dev/null | sed -n 's#.*@salesforce/cli/\([0-9][0-9.]*\).*#\1#p' | head -n1 || true)"
           if [ "$cliInstalled" = "$cliWanted" ]; then
             echo "sf CLI $cliInstalled already installed — skipping."
@@ -232,7 +347,7 @@ jobs:
             mkdir -p "$(dirname "$allow")"
             node -e 'const fs=require("fs");const p=process.argv[1];let a=[];try{a=JSON.parse(fs.readFileSync(p,"utf8"));if(!Array.isArray(a))a=[];}catch{}; if(!a.includes("sfdx-git-delta"))a.push("sfdx-git-delta"); fs.writeFileSync(p,JSON.stringify(a));' "$allow"
 
-            sgdWanted="$(npm view "sfdx-git-delta@${SGD_VERSION}" version)"
+            sgdWanted="$(exact sfdx-git-delta "$SGD_VERSION")"
             sgdInstalled="$(sf plugins 2>/dev/null | sed -n 's/.*sfdx-git-delta \([0-9][0-9.]*\).*/\1/p' | head -n1 || true)"
             if [ "$sgdInstalled" = "$sgdWanted" ]; then
               echo "sfdx-git-delta $sgdInstalled already installed — skipping."
@@ -243,6 +358,7 @@ jobs:
           fi
 
       - name: Authenticate to target org
+        if: inputs.org-mode != 'scratch'
         shell: bash
         env:
           SFDX_AUTH_URL: ${{ secrets.SFDX_AUTH_URL }}
@@ -252,18 +368,52 @@ jobs:
           trap 'rm -f "$authfile"' EXIT
           printf '%s' "$SFDX_AUTH_URL" > "$authfile"
           sf org login sfdx-url --sfdx-url-file "$authfile" --alias target-org --set-default
+          # Tells the final logout step this job owns the target-org login.
+          echo "CAIRNCI_LOGGED_IN=true" >> "$GITHUB_ENV"
 
-      - name: Prepare sources (delta or full branch)
-        id: delta
+      - name: Create scratch org
+        if: inputs.org-mode == 'scratch'
         shell: bash
         env:
-          SRC_DIR: ${{ env.EFFECTIVE_SOURCE_DIR }}
-          DELTA: ${{ env.EFFECTIVE_DELTA }}
-          ALLOW_DESTRUCTIVE: ${{ env.EFFECTIVE_ALLOW_DESTRUCTIVE_CHANGES }}
+          DEVHUB_SFDX_AUTH_URL: ${{ secrets.DEVHUB_SFDX_AUTH_URL }}
+          SCRATCH_DEF_FILE: ${{ inputs.scratch-def-file }}
+        run: |
+          set -euo pipefail
+          authfile="$(mktemp)"
+          trap 'rm -f "$authfile"' EXIT
+          printf '%s' "$DEVHUB_SFDX_AUTH_URL" > "$authfile"
+          # No --set-default-dev-hub: the Dev Hub is always passed explicitly, so the
+          # runner user's global config is left alone.
+          sf org login sfdx-url --sfdx-url-file "$authfile" --alias cairnci-devhub
+          echo "CAIRNCI_DEVHUB_LOGGED_IN=true" >> "$GITHUB_ENV"
+          # Mark before creating: a create that times out may still leave an org,
+          # and the cleanup step tolerates one that does not exist.
+          echo "CAIRNCI_SCRATCH_CREATED=true" >> "$GITHUB_ENV"
+          sf org create scratch \
+            --definition-file "$SCRATCH_DEF_FILE" \
+            --target-dev-hub cairnci-devhub \
+            --alias target-org \
+            --set-default \
+            --duration-days 1 \
+            --wait 30
+
+      # Delta base. With deltaBase: last-deploy (the default), a PR into a branch
+      # that sf-deploy.yml has deployed diffs from that branch's last
+      # successfully deployed commit (tag cairnci/deployed/<base>), the same
+      # base the deploy will use, so the validation can be quick-deployed. If
+      # the tag moves between validation and deploy, the trees differ and the
+      # deploy runs in full instead, which is safe. With no usable tag, or
+      # deltaBase: push, the base is the PR's own merge base, as before.
+      - name: Choose delta base
+        id: base
+        shell: bash
+        env:
+          DELTA_BASE: ${{ env.EFFECTIVE_DELTA_BASE }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
           EVENT_NAME: ${{ github.event_name }}
           MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
         run: |
           set -euo pipefail
           # Resolve the "from" ref. A pull_request checkout is GitHub's merge commit
@@ -282,12 +432,58 @@ jobs:
           else
             from="$(git rev-parse HEAD^ 2>/dev/null || echo HEAD)"
           fi
+          case "$DELTA_BASE" in
+            push) ;;
+            last-deploy)
+              branch="${BASE_REF:-${MERGE_GROUP_BASE_REF#refs/heads/}}"
+              if [ -n "$branch" ]; then
+                enc="${branch//%/%25}"
+                enc="${enc//\//%2F}"
+                tag="cairnci/deployed/${enc}"
+                if git fetch --no-tags --quiet origin "+refs/tags/${tag}:refs/tags/${tag}" 2>/dev/null; then
+                  last="$(git rev-parse "refs/tags/${tag}^{commit}")"
+                  if git merge-base --is-ancestor "$last" HEAD; then
+                    from="$last"
+                    echo "Using the last successful deploy of '$branch' ($last, tag $tag) as the delta base: it includes base-branch changes not deployed yet."
+                  else
+                    echo "::notice::$tag is not an ancestor of this commit; diffing from the merge base. sf-deploy.yml will run a full deploy for this change."
+                  fi
+                else
+                  echo "No $tag tag (branch not deployed with deploy tracking yet); diffing from the merge base."
+                fi
+              fi
+              ;;
+            *)
+              echo "::error::deltaBase must be 'last-deploy' or 'push' (got '$DELTA_BASE')." >&2
+              exit 1
+              ;;
+          esac
           echo "Delta base: $from"
           echo "from=$(git rev-parse "$from")" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare sources (delta or full branch)
+        id: delta
+        shell: bash
+        env:
+          SRC_DIR: ${{ env.EFFECTIVE_SOURCE_DIR }}
+          DELTA: ${{ env.EFFECTIVE_DELTA }}
+          ALLOW_DESTRUCTIVE: ${{ env.EFFECTIVE_ALLOW_DESTRUCTIVE_CHANGES }}
+          DELTA_BASE: ${{ steps.base.outputs.from }}
+        run: |
+          set -euo pipefail
+          from="$DELTA_BASE"
+          echo "from=$from" >> "$GITHUB_OUTPUT"
           if [ "$DELTA" != "true" ]; then
             echo "Full-branch mode: validating the entire '$SRC_DIR'."
             echo "deploy-dir=$SRC_DIR" >> "$GITHUB_OUTPUT"
             echo "has-changes=true" >> "$GITHUB_OUTPUT"
+            # Whether the package holds Apex decides if a change-scoped test level
+            # (RunSpecifiedTests, RunRelevantTests) has any coverage to check.
+            if [ -n "$(find "$SRC_DIR" \( -name '*.cls' -o -name '*.trigger' \) -print -quit 2>/dev/null)" ]; then
+              echo "has-apex=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "has-apex=false" >> "$GITHUB_OUTPUT"
+            fi
             if [ "${ALLOW_DESTRUCTIVE:-}" = "true" ]; then
               echo "Detecting deleted metadata for destructive change validation..."
               mkdir -p changed-sources
@@ -316,16 +512,28 @@ jobs:
           echo "----- delta package.xml -----"
           cat changed-sources/package/package.xml 2>/dev/null || echo "(none)"
           echo "deploy-dir=changed-sources/$SRC_DIR" >> "$GITHUB_OUTPUT"
+          # Apex added, changed or (when destructive changes are on) deleted.
+          apex_re='<name>[[:space:]]*Apex(Class|Trigger)[[:space:]]*</name>'
+          if grep -qE "$apex_re" changed-sources/package/package.xml 2>/dev/null \
+            || { [ "${ALLOW_DESTRUCTIVE:-}" = "true" ] && grep -qE "$apex_re" changed-sources/destructiveChanges/destructiveChanges.xml 2>/dev/null; }; then
+            echo "has-apex=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has-apex=false" >> "$GITHUB_OUTPUT"
+          fi
           if grep -q "<types>" changed-sources/package/package.xml 2>/dev/null; then
             echo "has-changes=true" >> "$GITHUB_OUTPUT"
           elif [ "${ALLOW_DESTRUCTIVE:-}" = "true" ] && grep -q "<types>" changed-sources/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
             # Deletions only: the additive package is empty, but there is still work.
             # Without this the change went green and the deletions never reached the org.
             echo "has-changes=true" >> "$GITHUB_OUTPUT"
-            echo "Only deletions changed — validateing the destructive changes."
+            echo "Only deletions changed — validating the destructive changes."
           else
             echo "has-changes=false" >> "$GITHUB_OUTPUT"
-            echo "No deployable metadata changed — nothing to validate."
+            # Visible on the run page, not just in the step log: a green check here
+            # means nothing was validated, not that a validation passed.
+            echo "::notice title=Nothing validated::No deployable metadata changed in '$SRC_DIR', so no validation was run against the org."
+            echo "### Nothing validated" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            echo "No deployable metadata changed in \`$SRC_DIR\`, so no validation was run against the org." >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
           fi
 
       # Consumer extensions pinned to the pre-validate phase run before any
@@ -334,7 +542,7 @@ jobs:
       - name: Extensions — pre-validate
         # The caller ships with core to CairnCI-Public in the same publish that
         # moves the v1 tag, so workflow and caller always come from one release.
-        uses: Fossiltalk/CairnCI-Public/.github/actions/extension-caller@v1
+        uses: Fossiltalk/CairnCI-Public/.github/actions/extension-caller@v1.5.0
         with:
           phase: pre-validate
           config-file: ${{ inputs.extensions-config-file }}
@@ -471,6 +679,7 @@ jobs:
           HAS_RULES: ${{ steps.split-rules.outputs.has-rules }}
           ALLOW_DESTRUCTIVE: ${{ env.EFFECTIVE_ALLOW_DESTRUCTIVE_CHANGES }}
           DELTA: ${{ env.EFFECTIVE_DELTA }}
+          ORG_MODE: ${{ inputs.org-mode }}
         run: |
           set -euo pipefail
           # --post-destructive-changes requires --manifest. Redirect sfdx-project.json to
@@ -492,11 +701,10 @@ jobs:
             _use_delta_pkg_dir
             args=(project deploy validate --manifest changed-sources/main-pkg.xml \
               --test-level "$TEST_LEVEL" --wait "$WAIT" --json)
-          # Destructive changes ride along with the split paths too; previously the
-          # rules/OmniStudio branch silently dropped them.
-          if [ "${ALLOW_DESTRUCTIVE:-}" = "true" ] && grep -q "<types>" changed-sources/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
-            args+=(--post-destructive-changes changed-sources/destructiveChanges/destructiveChanges.xml)
-          fi
+            # Destructive changes ride along with the rule split path.
+            if [ "${ALLOW_DESTRUCTIVE:-}" = "true" ] && grep -q "<types>" changed-sources/destructiveChanges/destructiveChanges.xml 2>/dev/null; then
+              args+=(--post-destructive-changes changed-sources/destructiveChanges/destructiveChanges.xml)
+            fi
           elif [ "${ALLOW_DESTRUCTIVE:-}" = "true" ] && [ -f changed-sources/destructiveChanges/destructiveChanges.xml ]; then
             if [ "${DELTA:-}" = "true" ]; then
               # Delta mode: package.xml is already scoped to changed metadata
@@ -527,7 +735,7 @@ jobs:
           set -e
           echo "$out"
           jobId="$(printf '%s' "$out" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const j=JSON.parse(d);process.stdout.write((j.result&&j.result.id)||"")}catch(e){}})')"
-          coveragePct="$(printf '%s' "$out" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const j=JSON.parse(d);const rtr=j.result&&j.result.details&&j.result.details.runTestResult;const raw=rtr&&rtr.codeCoverage;if(raw!==undefined&&!Array.isArray(raw)&&typeof raw!=="object")throw new Error("shape");const cov=raw===undefined?[]:(Array.isArray(raw)?raw:[raw]);const total=cov.reduce((s,c)=>s+(c.numLocations||0),0);const covered=cov.reduce((s,c)=>s+((c.numLocations||0)-(c.numLocationsNotCovered||0)),0);process.stdout.write(total>0?String(Math.floor(covered/total*100)):"100")}catch(e){process.stdout.write("unknown")}})')"
+          coveragePct="$(printf '%s' "$out" | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const j=JSON.parse(d);const rtr=j.result&&j.result.details&&j.result.details.runTestResult;const raw=rtr&&rtr.codeCoverage;if(raw!==undefined&&!Array.isArray(raw)&&typeof raw!=="object")throw new Error("shape");const cov=raw===undefined?[]:(Array.isArray(raw)?raw:[raw]);const total=cov.reduce((s,c)=>s+(c.numLocations||0),0);const covered=cov.reduce((s,c)=>s+((c.numLocations||0)-(c.numLocationsNotCovered||0)),0);const ran=Number((rtr&&rtr.numTestsRun)??(j.result&&j.result.numberTestsCompleted)??0);process.stdout.write(total>0?String(Math.floor(covered/total*100)):(ran>0?"100":"none"))}catch(e){process.stdout.write("unknown")}})')"
           # Record exactly what was validated. sf-deploy reuses this job-id only when
           # its own HEAD tree and delta-base tree match these, so a quick deploy can
           # never ship a package built from different content (a stale base, another
@@ -536,11 +744,15 @@ jobs:
           JOB_ID="$jobId" \
           TREE="$(git rev-parse 'HEAD^{tree}')" \
           BASE_TREE="$(git rev-parse "${DELTA_FROM}^{tree}")" \
-          node -e 'const e=process.env;require("fs").writeFileSync("validation.json",JSON.stringify({version:2,jobId:e.JOB_ID||"",sha:e.HEAD_SHA||"",tree:e.TREE,baseTree:e.BASE_TREE,delta:e.DELTA==="true",allowDestructive:e.ALLOW_DESTRUCTIVE==="true"})+"\n")'
+          node -e 'const e=process.env;require("fs").writeFileSync("validation.json",JSON.stringify({version:2,jobId:e.JOB_ID||"",sha:e.HEAD_SHA||"",tree:e.TREE,baseTree:e.BASE_TREE,delta:e.DELTA==="true",allowDestructive:e.ALLOW_DESTRUCTIVE==="true",orgMode:e.ORG_MODE})+"\n")'
           echo "job-id=$jobId" >> "$GITHUB_OUTPUT"
           echo "coverage=$coveragePct" >> "$GITHUB_OUTPUT"
           [ "$code" -eq 0 ] || { echo "::error::Validation failed." >&2; exit "$code"; }
-          echo "Validation OK. job-id=$jobId  coverage=${coveragePct}%"
+          if [ "$coveragePct" = "none" ]; then
+            echo "Validation OK. job-id=$jobId  coverage=n/a (no Apex tests ran)"
+          else
+            echo "Validation OK. job-id=$jobId  coverage=${coveragePct}%"
+          fi
 
       - name: Validate rules — Activate (check-only)
         if: steps.split-rules.outputs.has-rules == 'true'
@@ -562,12 +774,56 @@ jobs:
         env:
           COVERAGE: ${{ steps.validate.outputs.coverage }}
           MIN_COVERAGE: ${{ env.EFFECTIVE_MIN_COVERAGE }}
+          NO_TESTS_RUN: ${{ env.EFFECTIVE_NO_TESTS_RUN }}
+          TEST_LEVEL: ${{ env.EFFECTIVE_TEST_LEVEL }}
+          HAS_APEX: ${{ steps.delta.outputs.has-apex }}
         run: |
           set -euo pipefail
           # Fail closed: a malformed threshold or an unreadable result must not pass.
           if ! [[ "${MIN_COVERAGE}" =~ ^[0-9]+$ ]] || [ "${MIN_COVERAGE}" -gt 100 ]; then
             echo "::error::minCoverage must be a whole number from 0 to 100 (got '${MIN_COVERAGE}')." >&2
             exit 1
+          fi
+          case "${NO_TESTS_RUN}" in
+            warn|fail) ;;
+            *) echo "::error::noTestsRun must be 'warn' or 'fail' (got '${NO_TESTS_RUN}')." >&2; exit 1 ;;
+          esac
+          # What "no coverage" means depends on the test level:
+          #   NoTestRun                          no tests are expected: nothing to check.
+          #   RunLocalTests, RunAllTestsInOrg    the org's tests run whatever the change
+          #                                      holds, so coverage is always checked.
+          #   RunSpecifiedTests, RunRelevantTests  tests are scoped to the change, so a
+          #                                      change with no Apex (say, a custom
+          #                                      field) has no coverage to check.
+          # HAS_APEX is only trusted when it is exactly 'false'; anything else checks.
+          case "${TEST_LEVEL}" in
+            RunLocalTests|RunAllTestsInOrg) scope="org" ;;
+            *) scope="change" ;;
+          esac
+          if [ "${TEST_LEVEL}" != "NoTestRun" ] && [ "$scope" = "change" ] && [ "${HAS_APEX:-}" = "false" ]; then
+            echo "This change holds no Apex classes or triggers, and test-level ${TEST_LEVEL} only covers the change, so there is no coverage to check."
+            exit 0
+          fi
+          # No Apex tests ran, so there is no coverage to measure. Never report
+          # that as 100%: the deploy may still run tests and fail on them.
+          if [ "${COVERAGE}" = "none" ]; then
+            if [ "${TEST_LEVEL}" = "NoTestRun" ]; then
+              echo "No Apex tests ran (test-level NoTestRun), so there is no coverage to check."
+              exit 0
+            fi
+            if [ "$scope" = "org" ]; then
+              msg="No Apex tests ran in this validation although test-level ${TEST_LEVEL} runs the org's tests, so coverage could not be checked. The deploy may still run tests and fail on them."
+            else
+              msg="This change holds Apex, but no Apex tests ran in this validation (test-level ${TEST_LEVEL}), so coverage could not be checked. The deploy may still run tests and fail on them."
+            fi
+            {
+              echo "### Coverage not checked"
+              echo "$msg"
+            } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+            case "${NO_TESTS_RUN}" in
+              warn) echo "::warning title=No tests ran::${msg} Set noTestsRun to 'fail' to fail instead."; exit 0 ;;
+              fail) echo "::error title=No tests ran::${msg} (noTestsRun is 'fail')" >&2; exit 1 ;;
+            esac
           fi
           if ! [[ "${COVERAGE}" =~ ^[0-9]+$ ]]; then
             echo "::error::Could not read test coverage from the validation result (got '${COVERAGE}'); refusing to pass the coverage gate." >&2
@@ -580,8 +836,10 @@ jobs:
           fi
           echo "Coverage OK."
 
+      # Never published in scratch mode: a scratch org's validation can't be
+      # quick-deployed anywhere else (sf-deploy.yml also rejects orgMode 'scratch').
       - name: Upload validation job-id
-        if: steps.validate.outputs.job-id != ''
+        if: steps.validate.outputs.job-id != '' && inputs.org-mode != 'scratch'
         uses: actions/upload-artifact@v7
         with:
           name: sf-validation-${{ github.event.pull_request.head.sha || github.sha }}
@@ -593,7 +851,7 @@ jobs:
       # passed — this is for consumers who gate on their own post-checks).
       - name: Extensions — post-validate-success
         if: success()
-        uses: Fossiltalk/CairnCI-Public/.github/actions/extension-caller@v1
+        uses: Fossiltalk/CairnCI-Public/.github/actions/extension-caller@v1.5.0
         with:
           phase: post-validate-success
           config-file: ${{ inputs.extensions-config-file }}
@@ -602,9 +860,51 @@ jobs:
 
       - name: Extensions — post-validate-failure
         if: failure()
-        uses: Fossiltalk/CairnCI-Public/.github/actions/extension-caller@v1
+        uses: Fossiltalk/CairnCI-Public/.github/actions/extension-caller@v1.5.0
         with:
           phase: post-validate-failure
           config-file: ${{ inputs.extensions-config-file }}
           context: >-
             {"validateOutcome":"${{ steps.validate.outcome }}","jobId":"${{ steps.validate.outputs.job-id }}","coverage":"${{ steps.validate.outputs.coverage }}"}
+
+      # Last step, after every extension phase that may still use the org: on a
+      # persistent self-hosted runner the login above would otherwise leave
+      # live org auth in the runner user's ~/.sf and ~/.sfdx after the job.
+      # Harmless on GitHub-hosted runners, whose machine is discarded.
+      # Only when this job logged in, so a job that failed earlier never logs
+      # out another job's session.
+      - name: Log out of target org
+        if: always() && env.CAIRNCI_LOGGED_IN == 'true'
+        shell: bash
+        run: |
+          if out="$(sf org logout --target-org target-org --no-prompt 2>&1)"; then
+            echo "Logged out of target-org."
+          else
+            echo "::warning::Could not log out of target-org: $(printf '%s' "$out" | tail -n 1)"
+          fi
+          # Login set target-org as the global default; don't leave it dangling.
+          sf config unset target-org --global >/dev/null 2>&1 || true
+
+      # Scratch mode: delete the org this job created, then drop the Dev Hub
+      # login. Gated on the markers the create step wrote, like the logout above.
+      # The org also expires on its own after one day.
+      - name: Delete scratch org
+        if: always() && env.CAIRNCI_SCRATCH_CREATED == 'true'
+        shell: bash
+        run: |
+          if out="$(sf org delete scratch --target-org target-org --no-prompt 2>&1)"; then
+            echo "Deleted the scratch org."
+          else
+            echo "::warning::Could not delete the scratch org (it expires within a day): $(printf '%s' "$out" | tail -n 1)"
+          fi
+          sf config unset target-org --global >/dev/null 2>&1 || true
+
+      - name: Log out of Dev Hub
+        if: always() && env.CAIRNCI_DEVHUB_LOGGED_IN == 'true'
+        shell: bash
+        run: |
+          if out="$(sf org logout --target-org cairnci-devhub --no-prompt 2>&1)"; then
+            echo "Logged out of the Dev Hub."
+          else
+            echo "::warning::Could not log out of the Dev Hub: $(printf '%s' "$out" | tail -n 1)"
+          fi
