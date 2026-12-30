@@ -8,7 +8,7 @@
 CairnCI is a set of **reusable GitHub Actions workflows** plus an optional
 governance action. There are two supported ways to adopt it — pick one:
 
-| | **Path A — Reference (recommended)** | **Path B — Vendor (clone in)** |
+| Question | **Path A — Reference (recommended)** | **Path B — Vendor (clone in)** |
 |---|---|---|
 | How | Slim caller workflows call a pinned version of CairnCI (`@v1`); a local config file controls features/behavior. | Copy a pinned version of CairnCI's workflows + actions into your own repo and call them locally. |
 | You maintain | A few short caller files + `.cairnci/*.json`. | The caller files **and** the copied pipeline code. |
